@@ -1,0 +1,92 @@
+#include "tournament_service.hpp"
+
+#include <memory>
+#include <utility>
+
+#include "errors.hpp"
+#include "rps_cup.hpp"
+#include "football_cup.hpp"
+
+namespace {
+const std::string DISABLED = "0";
+const std::string KNOCKOUT = "1";
+
+void validate(const std::string& football, const std::string& rps) {
+    bool anyEnabled = false;
+    for (const std::string& choice : {football, rps}) {
+        if (choice != DISABLED && choice != KNOCKOUT) throw BadRequest();
+        anyEnabled = anyEnabled || choice != DISABLED;
+    }
+    if (!anyEnabled) throw BadRequest();
+}
+}  // namespace
+
+void TournamentService::create(const std::string& name, const std::string& football,
+                               const std::string& rps) {
+    validate(football, rps);
+    for (const auto& [id, tournament] : database_.tournaments())
+        if (tournament.name() == name) throw BadRequest();
+
+    Tournament tournament(database_.ids().next(), name);
+    // Cup ids are assigned in this order.
+    addCup<FootballCup>(tournament, football);
+    addCup<RpsCup>(tournament, rps);
+    database_.add(std::move(tournament));
+}
+
+template <typename CupType>
+void TournamentService::addCup(Tournament& tournament, const std::string& choice) {
+    if (choice == DISABLED) return;
+    auto cup = std::make_unique<CupType>(database_.ids().next(), tournament.id());
+    tournament.addCup(cup->id());
+    database_.add(std::move(cup));
+}
+
+void TournamentService::start(int tournamentId) {
+    Tournament& tournament = database_.tournament(tournamentId);
+    if (!tournament.isInRegistration()) throw BadRequest();
+    tournament.setState(TournamentState::Running);
+    for (auto& [id, invitation] : database_.invitations())
+        if (invitation.tournamentId() == tournamentId && invitation.isPending())
+            invitation.reject();
+    for (const int cupId : tournament.cupIds())
+        database_.cup(cupId).start(database_, database_.ids());
+    finishIfComplete(tournament);
+}
+
+void TournamentService::startMatch(int matchId) {
+    const auto [cup, match] = database_.match(matchId);
+    Tournament& tournament = database_.tournament(cup.tournamentId());
+    if (tournament.state() != TournamentState::Running || match.isFinished()) throw BadRequest();
+    cup.play(match, database_, database_.ids());
+    finishIfComplete(tournament);
+}
+
+void TournamentService::setStrategy(const std::string& player, int tournamentId,
+                                    const std::string& name, const std::string& moves) {
+    Tournament& tournament = database_.tournament(tournamentId);
+    const Cup* cup = findRpsCup(tournament);
+    if (!cup || cup->isOver()) throw BadRequest();
+    if (!cup->hasParticipant(player)) throw NotFound();
+    if (cup->hasLost(player)) throw BadRequest();
+    tournament.setStrategy(player, makeStrategy(name, moves));
+}
+
+void TournamentService::setLineup(const std::string& captain, int matchId, const Lineup& lineup) {
+    const auto [cup, match] = database_.match(matchId);
+    cup.setLineup(database_, match, captain, lineup);
+}
+
+void TournamentService::finishIfComplete(Tournament& tournament) {
+    for (const int cupId : tournament.cupIds())
+        if (!database_.cup(cupId).isOver()) return;
+    tournament.setState(TournamentState::Finished);
+}
+
+Cup* TournamentService::findRpsCup(const Tournament& tournament) {
+    for (const int cupId : tournament.cupIds()) {
+        Cup& cup = database_.cup(cupId);
+        if (dynamic_cast<RpsCup*>(&cup)) return &cup;
+    }
+    return nullptr;
+}
